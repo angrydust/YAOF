@@ -23,6 +23,7 @@ luci-i18n-nikki-zh-cn
 luci-i18n-package-manager-zh-cn
 luci-i18n-partexp-zh-cn
 luci-i18n-sqm-zh-cn
+luci-i18n-tailscale-community-zh-cn
 luci-i18n-upnp-zh-cn
 luci-i18n-vantage-theme-zh-cn
 luci-i18n-vantage-zh-cn
@@ -51,6 +52,8 @@ luci-app-3cat
 luci-app-airconnect
 luci-app-ddns
 ddns-scripts-cloudflare
+luci-app-tailscale-community
+tailscale
 luci-app-upnp
 luci-app-zerotier
 luci-proto-wireguard

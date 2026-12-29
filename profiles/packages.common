@@ -60,6 +60,7 @@ luci-proto-wireguard
 qrencode
 
 # System & Filesystem
+curl
 ethtool
 kmod-fs-f2fs
 kmod-tcp-bbr

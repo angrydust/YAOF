@@ -1,0 +1,549 @@
+#!/bin/sh
+# YAOF online one-click firmware upgrade helper
+
+CONFIG_NAME="yaof_upgrade"
+DEFAULT_REPO="angrydust/YAOF"
+STATE_FILE="/tmp/yaof-upgrade.state"
+LOG_FILE="/tmp/yaof-upgrade.log"
+LOCK_FILE="/tmp/yaof-upgrade.lock"
+TMP_IMAGE="/tmp/yaof-firmware.img.gz"
+
+json_escape() {
+	printf '%s' "$1" | sed \
+		-e 's/\\/\\\\/g' \
+		-e 's/"/\\"/g' \
+		-e 's/\t/\\t/g' \
+		-e 's/\r/\\r/g' | \
+		awk 'BEGIN{ORS=""}{if(NR>1)printf "\\n"; print}'
+}
+
+uci_get() {
+	uci -q get "${CONFIG_NAME}.main.$1" 2>/dev/null || true
+}
+
+get_repo() {
+	local r
+	r="$(uci_get repo)"
+	[ -n "$r" ] && printf '%s' "$r" || printf '%s' "$DEFAULT_REPO"
+}
+
+get_saved_proxy() {
+	uci_get proxy
+}
+
+get_saved_keep() {
+	local k
+	k="$(uci_get keep_config)"
+	[ "$k" = "0" ] && printf '0' || printf '1'
+}
+
+normalize_proxy() {
+	local raw="$1"
+	# Trim whitespace
+	raw="$(printf '%s' "$raw" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')"
+	[ -z "$raw" ] && return 0
+
+	# Strip optional socks5:// or socks5h:// scheme
+	case "$raw" in
+		socks5h://*) raw="${raw#socks5h://}" ;;
+		socks5://*)  raw="${raw#socks5://}" ;;
+		*://*)
+			echo "仅支持 socks5:// 或 socks5h:// 代理地址" >&2
+			return 1
+			;;
+	esac
+
+	# Reject unsafe characters
+	if ! printf '%s' "$raw" | grep -Eq '^[A-Za-z0-9._:@\[\]-]+$'; then
+		echo "SOCKS5 代理格式无效: $raw" >&2
+		return 1
+	fi
+
+	# Must contain host:port
+	if ! printf '%s' "$raw" | grep -Eq ':[0-9]{1,5}$'; then
+		echo "SOCKS5 代理必须包含端口，例如 127.0.0.1:7890" >&2
+		return 1
+	fi
+
+	printf '%s' "$raw"
+}
+
+save_proxy() {
+	local proxy="$1"
+	if ! uci -q get "${CONFIG_NAME}.main" >/dev/null 2>&1; then
+		touch "/etc/config/${CONFIG_NAME}"
+		uci -q set "${CONFIG_NAME}.main=main"
+		uci -q set "${CONFIG_NAME}.main.repo=$(get_repo)"
+	fi
+	uci -q set "${CONFIG_NAME}.main.proxy=${proxy}"
+	uci -q commit "${CONFIG_NAME}"
+}
+
+save_keep() {
+	local keep="$1"
+	if ! uci -q get "${CONFIG_NAME}.main" >/dev/null 2>&1; then
+		touch "/etc/config/${CONFIG_NAME}"
+		uci -q set "${CONFIG_NAME}.main=main"
+		uci -q set "${CONFIG_NAME}.main.repo=$(get_repo)"
+	fi
+	uci -q set "${CONFIG_NAME}.main.keep_config=${keep}"
+	uci -q commit "${CONFIG_NAME}"
+}
+
+detect_platform() {
+	local target="" board=""
+	if [ -f /etc/openwrt_release ]; then
+		# shellcheck disable=SC1091
+		. /etc/openwrt_release
+		target="${DISTRIB_TARGET:-}"
+	fi
+	[ -f /tmp/sysinfo/board_name ] && board="$(cat /tmp/sysinfo/board_name 2>/dev/null)"
+
+	case "$target" in
+		x86/64)
+			PLATFORM="x86-64"
+			ASSET_SUFFIX="combined-efi.img.gz"
+			;;
+		rockchip/armv8)
+			ASSET_SUFFIX="sysupgrade.img.gz"
+			case "$board" in
+				*nanopi-r2s*) PLATFORM="nanopi-r2s" ;;
+				*nanopi-r2c*) PLATFORM="nanopi-r2c" ;;
+				*nanopi-r3s*) PLATFORM="nanopi-r3s" ;;
+				*nanopi-r4s*) PLATFORM="nanopi-r4s" ;;
+				*) PLATFORM="unknown" ;;
+			esac
+			;;
+		*)
+			PLATFORM="unknown"
+			ASSET_SUFFIX="sysupgrade.img.gz"
+			;;
+	esac
+}
+
+get_current_version() {
+	local ver=""
+	if [ -f /etc/openwrt_release ]; then
+		# shellcheck disable=SC1091
+		. /etc/openwrt_release
+		ver="${DISTRIB_RELEASE:-}"
+	fi
+	printf '%s' "$ver"
+}
+
+get_current_revision() {
+	local rev=""
+	if [ -f /etc/openwrt_release ]; then
+		# shellcheck disable=SC1091
+		. /etc/openwrt_release
+		rev="${DISTRIB_REVISION:-}"
+	fi
+	printf '%s' "$rev"
+}
+
+write_state() {
+	local status="$1" stage="$2" message="$3"
+	cat > "$STATE_FILE" <<EOF
+STATUS=$(printf '%s' "$status" | tr '\n' ' ')
+STAGE=$(printf '%s' "$stage" | tr '\n' ' ')
+MESSAGE=$(printf '%s' "$message" | tr '\n' ' ')
+UPDATED=$(date '+%Y-%m-%d %H:%M:%S')
+EOF
+}
+
+log_msg() {
+	printf '[%s] %s\n' "$(date '+%H:%M:%S')" "$*" >> "$LOG_FILE"
+}
+
+is_running() {
+	[ -f "$LOCK_FILE" ] || return 1
+	local pid
+	pid="$(cat "$LOCK_FILE" 2>/dev/null)"
+	[ -n "$pid" ] && kill -0 "$pid" 2>/dev/null
+}
+
+curl_fetch() {
+	local proxy="$1"
+	shift
+	if [ -n "$proxy" ]; then
+		curl --socks5-hostname "$proxy" "$@"
+	else
+		curl "$@"
+	fi
+}
+
+cmd_status() {
+	detect_platform
+	local cur_ver cur_rev repo saved_proxy saved_keep
+	local status="idle" stage="" message="" updated="" logs="" running="false"
+
+	cur_ver="$(get_current_version)"
+	cur_rev="$(get_current_revision)"
+	repo="$(get_repo)"
+	saved_proxy="$(get_saved_proxy)"
+	saved_keep="$(get_saved_keep)"
+
+	if [ -f "$STATE_FILE" ]; then
+		status="$(sed -n 's/^STATUS=//p' "$STATE_FILE" | head -n 1)"
+		stage="$(sed -n 's/^STAGE=//p' "$STATE_FILE" | head -n 1)"
+		message="$(sed -n 's/^MESSAGE=//p' "$STATE_FILE" | head -n 1)"
+		updated="$(sed -n 's/^UPDATED=//p' "$STATE_FILE" | head -n 1)"
+	fi
+
+	if is_running; then
+		running="true"
+	elif [ "$status" = "running" ]; then
+		status="error"
+		message="升级任务异常中断"
+	fi
+
+	if [ -f "$LOG_FILE" ]; then
+		logs="$(tail -n 40 "$LOG_FILE" 2>/dev/null)"
+	fi
+
+	printf '{"ok":true,"current_version":"%s","current_revision":"%s","platform":"%s","asset_suffix":"%s","repo":"%s","proxy":"%s","keep_config":%s,"running":%s,"status":"%s","stage":"%s","message":"%s","updated":"%s","logs":"%s"}\n' \
+		"$(json_escape "$cur_ver")" \
+		"$(json_escape "$cur_rev")" \
+		"$(json_escape "$PLATFORM")" \
+		"$(json_escape "$ASSET_SUFFIX")" \
+		"$(json_escape "$repo")" \
+		"$(json_escape "$saved_proxy")" \
+		"$([ "$saved_keep" = "1" ] && echo true || echo false)" \
+		"$running" \
+		"$(json_escape "$status")" \
+		"$(json_escape "$stage")" \
+		"$(json_escape "$message")" \
+		"$(json_escape "$updated")" \
+		"$(json_escape "$logs")"
+}
+
+compare_versions() {
+	# Compare two dot-separated versions (e.g. 25.12.5 vs v25.12.6).
+	# Outputs: newer (remote > local), same (remote == local), older (remote < local), unknown.
+	local local_v="${1#v}" remote_v="${2#v}"
+	if [ -z "$local_v" ] || [ -z "$remote_v" ]; then
+		printf 'unknown'
+		return
+	fi
+	awk -v l="$local_v" -v r="$remote_v" 'BEGIN {
+		sub(/[-+~].*$/, "", l); sub(/[-+~].*$/, "", r);
+		nl = split(l, a, "."); nr = split(r, b, ".");
+		n = (nl > nr) ? nl : nr;
+		for (i = 1; i <= n; i++) {
+			av = (i <= nl && a[i] ~ /^[0-9]+$/) ? (a[i] + 0) : 0;
+			bv = (i <= nr && b[i] ~ /^[0-9]+$/) ? (b[i] + 0) : 0;
+			if (bv > av) { print "newer"; exit }
+			if (bv < av) { print "older"; exit }
+		}
+		print "same";
+	}'
+}
+
+cmd_check() {
+	local proxy="" proxy_set=0
+	while [ $# -gt 0 ]; do
+		case "$1" in
+			--proxy)
+				proxy="$2"
+				proxy_set=1
+				shift 2
+				;;
+			*)
+				shift
+				;;
+		esac
+	done
+
+	if [ "$proxy_set" -eq 0 ]; then
+		proxy="$(get_saved_proxy)"
+	fi
+
+	local err
+	if ! proxy="$(normalize_proxy "$proxy")"; then
+		printf '{"ok":false,"error":"%s"}\n' "$(json_escape "SOCKS5 代理地址格式无效，请使用如 127.0.0.1:7890 或 socks5://127.0.0.1:7890")"
+		return 1
+	fi
+
+	detect_platform
+	if [ "$PLATFORM" = "unknown" ]; then
+		printf '{"ok":false,"error":"%s"}\n' "$(json_escape "暂不支持当前硬件平台的自动升级")"
+		return 1
+	fi
+
+	local repo cur_ver api_url tmp_json curl_err
+	repo="$(get_repo)"
+	cur_ver="$(get_current_version)"
+	api_url="https://api.github.com/repos/${repo}/releases?per_page=20"
+	tmp_json="/tmp/yaof-releases.json"
+	rm -f "$tmp_json"
+
+	if ! curl_err="$(curl_fetch "$proxy" -fsSL --connect-timeout 15 --max-time 30 \
+		-H "Accept: application/vnd.github+json" \
+		-H "User-Agent: YAOF-Upgrader" \
+		"$api_url" -o "$tmp_json" 2>&1)"; then
+		rm -f "$tmp_json"
+		printf '{"ok":false,"error":"%s"}\n' "$(json_escape "请求 GitHub Releases 失败: ${curl_err}")"
+		return 1
+	fi
+
+	# Parse matching YAOF release asset using jsonfilter
+	local found_tag="" found_name="" found_pub="" found_asset="" found_url="" found_size="0" found_digest=""
+	local r_idx=0
+	while :; do
+		local tag draft prerelease pub r_name
+		tag="$(jsonfilter -i "$tmp_json" -e "@[${r_idx}].tag_name" 2>/dev/null || true)"
+		[ -z "$tag" ] && break
+
+		draft="$(jsonfilter -i "$tmp_json" -e "@[${r_idx}].draft" 2>/dev/null || true)"
+		prerelease="$(jsonfilter -i "$tmp_json" -e "@[${r_idx}].prerelease" 2>/dev/null || true)"
+		if [ "$draft" = "true" ] || [ "$prerelease" = "true" ]; then
+			r_idx=$((r_idx + 1))
+			continue
+		fi
+
+		local a_idx=0
+		while :; do
+			local a_name a_url a_size a_digest
+			a_name="$(jsonfilter -i "$tmp_json" -e "@[${r_idx}].assets[${a_idx}].name" 2>/dev/null || true)"
+			[ -z "$a_name" ] && break
+
+			case "$a_name" in
+				"YAOF-${PLATFORM}-"*"${ASSET_SUFFIX}")
+					a_url="$(jsonfilter -i "$tmp_json" -e "@[${r_idx}].assets[${a_idx}].browser_download_url" 2>/dev/null || true)"
+					a_size="$(jsonfilter -i "$tmp_json" -e "@[${r_idx}].assets[${a_idx}].size" 2>/dev/null || printf '0')"
+					a_digest="$(jsonfilter -i "$tmp_json" -e "@[${r_idx}].assets[${a_idx}].digest" 2>/dev/null || true)"
+					found_tag="$tag"
+					found_name="$(jsonfilter -i "$tmp_json" -e "@[${r_idx}].name" 2>/dev/null || printf '%s' "$tag")"
+					found_pub="$(jsonfilter -i "$tmp_json" -e "@[${r_idx}].published_at" 2>/dev/null || true)"
+					found_asset="$a_name"
+					found_url="$a_url"
+					found_size="$a_size"
+					found_digest="$a_digest"
+					break 2
+					;;
+			esac
+			a_idx=$((a_idx + 1))
+		done
+		r_idx=$((r_idx + 1))
+	done
+
+	rm -f "$tmp_json"
+
+	if [ -z "$found_asset" ] || [ -z "$found_url" ]; then
+		printf '{"ok":false,"error":"%s","current_version":"%s","platform":"%s","repo":"%s"}\n' \
+			"$(json_escape "在 ${repo} 的 Releases 中未找到适配 ${PLATFORM} 的 YAOF 固件 (*${ASSET_SUFFIX})")" \
+			"$(json_escape "$cur_ver")" \
+			"$(json_escape "$PLATFORM")" \
+			"$(json_escape "$repo")"
+		return 1
+	fi
+
+	local cmp has_update="false"
+	cmp="$(compare_versions "$cur_ver" "$found_tag")"
+	if [ "$cmp" = "newer" ]; then
+		has_update="true"
+	fi
+
+	printf '{"ok":true,"current_version":"%s","latest_version":"%s","release_name":"%s","published_at":"%s","platform":"%s","asset_name":"%s","asset_url":"%s","asset_size":%s,"digest":"%s","compare":"%s","has_update":%s,"proxy_used":"%s","repo":"%s"}\n' \
+		"$(json_escape "$cur_ver")" \
+		"$(json_escape "$found_tag")" \
+		"$(json_escape "$found_name")" \
+		"$(json_escape "$found_pub")" \
+		"$(json_escape "$PLATFORM")" \
+		"$(json_escape "$found_asset")" \
+		"$(json_escape "$found_url")" \
+		"${found_size:-0}" \
+		"$(json_escape "$found_digest")" \
+		"$(json_escape "$cmp")" \
+		"$has_update" \
+		"$(json_escape "$proxy")" \
+		"$(json_escape "$repo")"
+}
+
+run_worker() {
+	local proxy="$1" keep="$2" url="$3" asset_name="$4" version="$5" digest="$6"
+	echo "$$" > "$LOCK_FILE"
+	trap 'rm -f "$LOCK_FILE"' EXIT
+
+	: > "$LOG_FILE"
+	write_state "running" "prepare" "正在准备升级..."
+	log_msg "开始 YAOF 在线升级"
+	log_msg "保留配置: $([ "$keep" = "1" ] && echo 是 || echo 否)"
+	[ -n "$proxy" ] && log_msg "使用 SOCKS5 代理: ${proxy}" || log_msg "连接方式: 直连"
+
+	if [ -z "$url" ] || [ -z "$asset_name" ]; then
+		write_state "running" "checking" "正在检查最新固件版本..."
+		log_msg "正在从 GitHub Releases 查询适配固件..."
+		local check_out
+		if ! check_out="$(cmd_check --proxy "$proxy")"; then
+			local err_msg
+			err_msg="$(printf '%s' "$check_out" | jsonfilter -e '@.error' 2>/dev/null || printf '检查更新失败')"
+			log_msg "错误: ${err_msg}"
+			write_state "error" "checking" "$err_msg"
+			return 1
+		fi
+		url="$(printf '%s' "$check_out" | jsonfilter -e '@.asset_url' 2>/dev/null || true)"
+		asset_name="$(printf '%s' "$check_out" | jsonfilter -e '@.asset_name' 2>/dev/null || true)"
+		version="$(printf '%s' "$check_out" | jsonfilter -e '@.latest_version' 2>/dev/null || true)"
+		digest="$(printf '%s' "$check_out" | jsonfilter -e '@.digest' 2>/dev/null || true)"
+	fi
+
+	if [ -z "$url" ]; then
+		log_msg "错误: 未获取到固件下载地址"
+		write_state "error" "checking" "未获取到固件下载地址"
+		return 1
+	fi
+
+	log_msg "目标固件: ${asset_name} (${version:-unknown})"
+	write_state "running" "downloading" "正在下载固件: ${asset_name}"
+	rm -f "$TMP_IMAGE"
+
+	if ! curl_fetch "$proxy" -fSL --connect-timeout 20 --max-time 600 --retry 2 --retry-delay 2 \
+		-A "YAOF-Upgrader" -o "$TMP_IMAGE" "$url" >> "$LOG_FILE" 2>&1; then
+		rm -f "$TMP_IMAGE"
+		log_msg "错误: 固件下载失败"
+		write_state "error" "downloading" "固件下载失败，请检查网络或 SOCKS5 代理设置"
+		return 1
+	fi
+
+	if [ ! -s "$TMP_IMAGE" ]; then
+		rm -f "$TMP_IMAGE"
+		log_msg "错误: 下载的固件文件为空"
+		write_state "error" "downloading" "下载的固件文件为空"
+		return 1
+	fi
+
+	local dl_size
+	dl_size="$(wc -c < "$TMP_IMAGE" 2>/dev/null || printf '0')"
+	log_msg "下载完成，大小: ${dl_size} bytes"
+
+	# Verify SHA256 digest if provided by GitHub Releases API
+	case "$digest" in
+		sha256:*)
+			write_state "running" "verifying" "正在校验固件 SHA256..."
+			local expected actual
+			expected="${digest#sha256:}"
+			actual="$(sha256sum "$TMP_IMAGE" 2>/dev/null | awk '{print $1}')"
+			if [ "$actual" != "$expected" ]; then
+				rm -f "$TMP_IMAGE"
+				log_msg "错误: SHA256 校验失败 (期望 ${expected}, 实际 ${actual})"
+				write_state "error" "verifying" "SHA256 校验失败，已中止升级"
+				return 1
+			fi
+			log_msg "SHA256 校验通过"
+			;;
+	esac
+
+	write_state "running" "verifying" "正在执行 sysupgrade 镜像预检..."
+	log_msg "执行 sysupgrade -T 校验..."
+	if ! sysupgrade -T "$TMP_IMAGE" >> "$LOG_FILE" 2>&1; then
+		log_msg "错误: 固件镜像校验未通过，已中止升级"
+		write_state "error" "verifying" "固件镜像校验未通过 (sysupgrade -T)"
+		return 1
+	fi
+	log_msg "固件校验通过，即将刷入并重启设备..."
+	write_state "running" "flashing" "校验通过，正在刷入固件并重启，请等待约 1-3 分钟..."
+	sleep 2
+
+	if [ "$keep" = "1" ]; then
+		sysupgrade "$TMP_IMAGE" >> "$LOG_FILE" 2>&1
+	else
+		sysupgrade -n "$TMP_IMAGE" >> "$LOG_FILE" 2>&1
+	fi
+}
+
+cmd_upgrade() {
+	local proxy="" proxy_set=0 keep="" save_p=0 url="" asset_name="" version="" digest=""
+	while [ $# -gt 0 ]; do
+		case "$1" in
+			--proxy)
+				proxy="$2"
+				proxy_set=1
+				shift 2
+				;;
+			--save-proxy)
+				save_p=1
+				shift
+				;;
+			--keep)
+				keep="$2"
+				shift 2
+				;;
+			--url)
+				url="$2"
+				shift 2
+				;;
+			--name)
+				asset_name="$2"
+				shift 2
+				;;
+			--version)
+				version="$2"
+				shift 2
+				;;
+			--digest)
+				digest="$2"
+				shift 2
+				;;
+			*)
+				shift
+				;;
+		esac
+	done
+
+	if is_running; then
+		printf '{"ok":false,"error":"%s"}\n' "$(json_escape "已有升级任务正在运行，请稍候")"
+		return 1
+	fi
+
+	if [ "$proxy_set" -eq 0 ]; then
+		proxy="$(get_saved_proxy)"
+	fi
+
+	if ! proxy="$(normalize_proxy "$proxy")"; then
+		printf '{"ok":false,"error":"%s"}\n' "$(json_escape "SOCKS5 代理地址格式无效，请使用如 127.0.0.1:7890 或 socks5://127.0.0.1:7890")"
+		return 1
+	fi
+
+	[ -z "$keep" ] && keep="$(get_saved_keep)"
+	[ "$keep" = "0" ] || keep="1"
+
+	if [ "$save_p" -eq 1 ]; then
+		save_proxy "$proxy"
+		save_keep "$keep"
+	fi
+
+	# Run upgrade asynchronously so LuCI HTTP request returns immediately
+	if command -v setsid >/dev/null 2>&1; then
+		setsid "$0" _worker "$proxy" "$keep" "$url" "$asset_name" "$version" "$digest" </dev/null >/dev/null 2>&1 &
+	else
+		nohup "$0" _worker "$proxy" "$keep" "$url" "$asset_name" "$version" "$digest" </dev/null >/dev/null 2>&1 &
+	fi
+	local wpid=$!
+	printf '{"ok":true,"started":true,"pid":%s}\n' "$wpid"
+}
+
+cmd_set_proxy() {
+	local proxy="${1:-}"
+	if ! proxy="$(normalize_proxy "$proxy")"; then
+		printf '{"ok":false,"error":"%s"}\n' "$(json_escape "SOCKS5 代理地址格式无效")"
+		return 1
+	fi
+	save_proxy "$proxy"
+	printf '{"ok":true,"proxy":"%s"}\n' "$(json_escape "$proxy")"
+}
+
+subcmd="${1:-status}"
+[ $# -gt 0 ] && shift
+
+case "$subcmd" in
+	status)    cmd_status "$@" ;;
+	check)     cmd_check "$@" ;;
+	upgrade)   cmd_upgrade "$@" ;;
+	set-proxy) cmd_set_proxy "$@" ;;
+	_worker)   run_worker "$@" ;;
+	*)
+		echo "Usage: $0 {status|check|upgrade|set-proxy}" >&2
+		exit 1
+		;;
+esac

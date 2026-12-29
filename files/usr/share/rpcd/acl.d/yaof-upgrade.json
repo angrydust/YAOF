@@ -1,0 +1,18 @@
+{
+	"luci-yaof-upgrade": {
+		"description": "Allow YAOF online firmware upgrade via LuCI Backup/Flash page",
+		"read": {
+			"cgi-io": [ "exec" ],
+			"file": {
+				"/usr/bin/yaof-upgrade": [ "exec" ]
+			},
+			"uci": [ "yaof_upgrade" ]
+		},
+		"write": {
+			"file": {
+				"/usr/bin/yaof-upgrade": [ "exec" ]
+			},
+			"uci": [ "yaof_upgrade" ]
+		}
+	}
+}

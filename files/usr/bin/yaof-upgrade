@@ -240,13 +240,17 @@ compare_versions() {
 }
 
 cmd_check() {
-	local proxy="" proxy_set=0
+	local proxy="" proxy_set=0 save_p=0
 	while [ $# -gt 0 ]; do
 		case "$1" in
 			--proxy)
 				proxy="$2"
 				proxy_set=1
 				shift 2
+				;;
+			--save-proxy)
+				save_p=1
+				shift
 				;;
 			*)
 				shift
@@ -262,6 +266,10 @@ cmd_check() {
 	if ! proxy="$(normalize_proxy "$proxy")"; then
 		printf '{"ok":false,"error":"%s"}\n' "$(json_escape "SOCKS5 代理地址格式无效，请使用如 127.0.0.1:7890 或 socks5://127.0.0.1:7890")"
 		return 1
+	fi
+
+	if [ "$save_p" -eq 1 ]; then
+		save_proxy "$proxy"
 	fi
 
 	detect_platform

@@ -161,12 +161,16 @@ return baseclass.extend({
 			state.pollTimer = window.setInterval(pollStatus, 2000);
 		}
 
-		function runCheck() {
+		function runCheck(saveProxy) {
 			var proxy = proxyInput.value.trim();
 			setBusy(true);
-			setResult('正在自动检查 GitHub Releases 最新固件' + (proxy ? '（SOCKS5: ' + proxy + '）' : '（直连）') + '...', '');
+			setResult('正在' + (saveProxy ? '检查' : '自动检查') + ' GitHub Releases 最新固件' + (proxy ? '（SOCKS5: ' + proxy + '）' : '（直连）') + '...', '');
 
-			return callHelper([ 'check', '--proxy', proxy ]).then(function(data) {
+			var args = [ 'check', '--proxy', proxy ];
+			if (saveProxy)
+				args.push('--save-proxy');
+
+			return callHelper(args).then(function(data) {
 				state.latestInfo = data;
 				var cmp = data.compare || (data.has_update ? 'newer' : 'same');
 				var pubDate = data.published_at ? data.published_at.slice(0, 10) : '';
@@ -191,7 +195,9 @@ return baseclass.extend({
 			});
 		}
 
-		checkBtn.addEventListener('click', runCheck);
+		checkBtn.addEventListener('click', function() {
+			runCheck(true);
+		});
 
 		upgradeBtn.addEventListener('click', function() {
 			var proxy = proxyInput.value.trim();
@@ -242,7 +248,7 @@ return baseclass.extend({
 		callHelper([ 'status' ]).then(function(data) {
 			updateStatusUI(data);
 			if (!data.running && !isReadonlyView)
-				runCheck();
+				runCheck(false);
 		}).catch(function(err) {
 			infoNode.textContent = '无法读取升级脚本状态：' + err.message;
 		});

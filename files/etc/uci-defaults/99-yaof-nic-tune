@@ -1,0 +1,7 @@
+#!/bin/sh
+
+if [ -x /etc/init.d/yaof-nic-tune ]; then
+	/etc/init.d/yaof-nic-tune enable
+fi
+
+exit 0

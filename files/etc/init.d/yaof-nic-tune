@@ -1,0 +1,49 @@
+#!/bin/sh /etc/rc.common
+
+START=19
+STOP=10
+
+tune_nic() {
+	local nic="$1"
+	local ethtool_g rx_max tx_max rx_cur tx_cur changed=0
+
+	[ -d "/sys/class/net/${nic}/device" ] || return 0
+	[ "$(cat "/sys/class/net/${nic}/type" 2>/dev/null)" = "1" ] || return 0
+
+	ethtool_g="$(ethtool -g "$nic" 2>/dev/null)" || return 0
+	[ -n "$ethtool_g" ] || return 0
+
+	rx_max="$(printf '%s\n' "$ethtool_g" | awk '/^Pre-set maximums:/{f=1;next} /^Current hardware settings:/{f=0} f && $1=="RX:"{print $2; exit}')"
+	tx_max="$(printf '%s\n' "$ethtool_g" | awk '/^Pre-set maximums:/{f=1;next} /^Current hardware settings:/{f=0} f && $1=="TX:"{print $2; exit}')"
+	rx_cur="$(printf '%s\n' "$ethtool_g" | awk '/^Current hardware settings:/{f=1;next} f && $1=="RX:"{print $2; exit}')"
+	tx_cur="$(printf '%s\n' "$ethtool_g" | awk '/^Current hardware settings:/{f=1;next} f && $1=="TX:"{print $2; exit}')"
+
+	if [ -n "$rx_max" ] && [ "$rx_max" != "0" ] && [ -n "$rx_cur" ] && [ "$rx_cur" -lt "$rx_max" ] 2>/dev/null; then
+		if ethtool -G "$nic" rx "$rx_max" >/dev/null 2>&1; then
+			changed=1
+		fi
+	fi
+
+	if [ -n "$tx_max" ] && [ "$tx_max" != "0" ] && [ -n "$tx_cur" ] && [ "$tx_cur" -lt "$tx_max" ] 2>/dev/null; then
+		if ethtool -G "$nic" tx "$tx_max" >/dev/null 2>&1; then
+			changed=1
+		fi
+	fi
+
+	if ethtool -c "$nic" 2>/dev/null | grep -q "Adaptive RX:"; then
+		ethtool -C "$nic" adaptive-rx on adaptive-tx on >/dev/null 2>&1 || true
+	fi
+
+	if [ "$changed" -eq 1 ]; then
+		logger -t yaof-nic-tune "Maximized ring buffers for ${nic} (RX:${rx_cur}->${rx_max}, TX:${tx_cur}->${tx_max})"
+	fi
+}
+
+start() {
+	command -v ethtool >/dev/null 2>&1 || return 0
+
+	for path in /sys/class/net/*; do
+		[ -e "$path" ] || continue
+		tune_nic "$(basename "$path")"
+	done
+}

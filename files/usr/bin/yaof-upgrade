@@ -121,6 +121,16 @@ detect_platform() {
 	esac
 }
 
+detect_fstype() {
+	if mount 2>/dev/null | grep -Eq ' on / type overlay '; then
+		printf 'squashfs'
+	elif mount 2>/dev/null | grep -Eq ' on / type ext4 '; then
+		printf 'ext4'
+	else
+		printf 'squashfs'
+	fi
+}
+
 get_current_version() {
 	local ver=""
 	if [ -f /etc/openwrt_release ]; then
@@ -294,8 +304,12 @@ cmd_check() {
 		return 1
 	fi
 
-	# Parse matching YAOF release asset using jsonfilter
-	local found_tag="" found_name="" found_pub="" found_asset="" found_url="" found_size="0" found_digest=""
+	# Parse best matching YAOF release asset using jsonfilter:
+	# - Prefer assets matching current root filesystem type (squashfs vs ext4)
+	# - Within the same preference, pick the newest updated_at / asset name
+	local pref_fs
+	pref_fs="$(detect_fstype)"
+	local found_tag="" found_name="" found_pub="" found_asset="" found_url="" found_size="0" found_digest="" found_updated=""
 	local r_idx=0
 	while :; do
 		local tag draft prerelease pub r_name
@@ -309,9 +323,10 @@ cmd_check() {
 			continue
 		fi
 
+		local best_prio=-1 best_upd="" best_name="" best_url="" best_size="0" best_digest=""
 		local a_idx=0
 		while :; do
-			local a_name a_url a_size a_digest
+			local a_name a_url a_size a_digest a_upd prio take=0
 			a_name="$(jsonfilter -i "$tmp_json" -e "@[${r_idx}].assets[${a_idx}].name" 2>/dev/null || true)"
 			[ -z "$a_name" ] && break
 
@@ -320,18 +335,44 @@ cmd_check() {
 					a_url="$(jsonfilter -i "$tmp_json" -e "@[${r_idx}].assets[${a_idx}].browser_download_url" 2>/dev/null || true)"
 					a_size="$(jsonfilter -i "$tmp_json" -e "@[${r_idx}].assets[${a_idx}].size" 2>/dev/null || printf '0')"
 					a_digest="$(jsonfilter -i "$tmp_json" -e "@[${r_idx}].assets[${a_idx}].digest" 2>/dev/null || true)"
-					found_tag="$tag"
-					found_name="$(jsonfilter -i "$tmp_json" -e "@[${r_idx}].name" 2>/dev/null || printf '%s' "$tag")"
-					found_pub="$(jsonfilter -i "$tmp_json" -e "@[${r_idx}].published_at" 2>/dev/null || true)"
-					found_asset="$a_name"
-					found_url="$a_url"
-					found_size="$a_size"
-					found_digest="$a_digest"
-					break 2
+					a_upd="$(jsonfilter -i "$tmp_json" -e "@[${r_idx}].assets[${a_idx}].updated_at" 2>/dev/null || true)"
+					prio=0
+					case "$a_name" in
+						*"-${pref_fs}-"*) prio=1 ;;
+					esac
+					if [ "$prio" -gt "$best_prio" ]; then
+						take=1
+					elif [ "$prio" -eq "$best_prio" ]; then
+						if [ "$a_upd" \> "$best_upd" ]; then
+							take=1
+						elif [ "$a_upd" = "$best_upd" ] && [ "$a_name" \> "$best_name" ]; then
+							take=1
+						fi
+					fi
+					if [ "$take" -eq 1 ]; then
+						best_prio="$prio"
+						best_upd="$a_upd"
+						best_name="$a_name"
+						best_url="$a_url"
+						best_size="$a_size"
+						best_digest="$a_digest"
+					fi
 					;;
 			esac
 			a_idx=$((a_idx + 1))
 		done
+
+		if [ -n "$best_name" ]; then
+			found_tag="$tag"
+			found_name="$(jsonfilter -i "$tmp_json" -e "@[${r_idx}].name" 2>/dev/null || printf '%s' "$tag")"
+			found_pub="$(jsonfilter -i "$tmp_json" -e "@[${r_idx}].published_at" 2>/dev/null || true)"
+			found_asset="$best_name"
+			found_url="$best_url"
+			found_size="$best_size"
+			found_digest="$best_digest"
+			found_updated="$best_upd"
+			break
+		fi
 		r_idx=$((r_idx + 1))
 	done
 
@@ -352,11 +393,13 @@ cmd_check() {
 		has_update="true"
 	fi
 
-	printf '{"ok":true,"current_version":"%s","latest_version":"%s","release_name":"%s","published_at":"%s","platform":"%s","asset_name":"%s","asset_url":"%s","asset_size":%s,"digest":"%s","compare":"%s","has_update":%s,"proxy_used":"%s","repo":"%s"}\n' \
+	printf '{"ok":true,"current_version":"%s","latest_version":"%s","release_name":"%s","published_at":"%s","asset_updated_at":"%s","fstype":"%s","platform":"%s","asset_name":"%s","asset_url":"%s","asset_size":%s,"digest":"%s","compare":"%s","has_update":%s,"proxy_used":"%s","repo":"%s"}\n' \
 		"$(json_escape "$cur_ver")" \
 		"$(json_escape "$found_tag")" \
 		"$(json_escape "$found_name")" \
 		"$(json_escape "$found_pub")" \
+		"$(json_escape "$found_updated")" \
+		"$(json_escape "$pref_fs")" \
 		"$(json_escape "$PLATFORM")" \
 		"$(json_escape "$found_asset")" \
 		"$(json_escape "$found_url")" \
